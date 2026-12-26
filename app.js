@@ -205,7 +205,7 @@ function speak(text) {
    настроек нет. Недостающее каждый раз считается заново по кэшу, поэтому обрыв
    ничего не портит: при следующем открытии докачается только то, чего нет, -
    в том числе звук новых слов. */
-const AUDIO_CACHE = `${L.key}-audio-v1`;       // то же имя - в sw.js
+const AUDIO_CACHE = `${L.key}-audio-v2`;       // то же имя - в sw.js; файлы изменились - номер +1, и телефон скачает их заново
 let audioRun = null;                           // идущее скачивание: { voice, ctl }
 const curVoice = () => (L.voice.single ? 'f' : S.prog.set.voice);
 
@@ -238,7 +238,7 @@ async function downloadAudio() {
           const url = miss[next++];
           let res;
           try {
-            res = await fetch(url, { headers: { 'x-save': '1' }, signal: run.ctl.signal });
+            res = await fetch(url, { cache: 'reload', headers: { 'x-save': '1' }, signal: run.ctl.signal });
             if (res.status !== 200) throw new Error(res.status);
             res = new Response(await res.arrayBuffer(), { headers: { 'Content-Type': 'audio/mpeg' } });
           } catch (e) { bad++; continue; }

@@ -3,7 +3,7 @@ importScripts('config.js');
 /* Офлайн-кэш: оболочка и словарь - заранее, озвучку целиком
    докачивает страница в фоне (см. «озвучка на телефоне» в app.js). */
 const SHELL = `${L.key}-shell-v8`;
-const AUDIO = `${L.key}-audio-v1`;           // то же имя - в app.js
+const AUDIO = `${L.key}-audio-v2`;           // то же имя - в app.js
 const SHELL_FILES = [
   './', './index.html', './style.css', './app.js', './config.js', './manifest.json',
   './icons/icon-192-v2.png', './icons/apple-touch-icon-v2.png',
@@ -42,7 +42,7 @@ async function audioResponse(e) {
   const cache = await caches.open(AUDIO), url = e.request.url;
   let res = await cache.match(url, { ignoreVary: true });
   if (!res) {
-    res = await fetch(url);
+    res = await fetch(url, { cache: 'no-cache' });        // не старый файл из кэша браузера
     if (res.status !== 200) return res;
     const copy = res.clone();
     e.waitUntil(cache.put(url, copy).catch(() => {}));   // нет места - просто играем из сети

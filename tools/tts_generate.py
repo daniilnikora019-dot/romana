@@ -2,6 +2,8 @@
 """Озвучка словаря голосами Microsoft (ka-GE) через edge-tts."""
 import asyncio, hashlib, json, os, sys, time
 import edge_tts
+sys.path.insert(0, os.path.expanduser('~/Developer/apps/kartuli/tools'))
+from trim_audio import trim_file
 
 BASE = os.path.expanduser('~/Developer/apps/romana')
 VOICES = {'f': 'ro-RO-AlinaNeural', 'm': 'ro-RO-EmilNeural'}
@@ -34,6 +36,7 @@ async def one(text, voice, path, sem, stats):
                 await comm.save(tmp)
                 if os.path.getsize(tmp) < 500:
                     raise RuntimeError('too small')
+                await asyncio.to_thread(trim_file, tmp)      # тишина по краям
                 os.replace(tmp, path)
                 stats['done'] += 1
                 if stats['done'] % 250 == 0:
@@ -54,7 +57,7 @@ async def main(which):
     os.makedirs(outdir, exist_ok=True)
     texts = collect()
     todo = [(t, f'{outdir}/{key(t)}.mp3') for t in texts]
-    todo = [(t, p) for t, p in todo if not (os.path.exists(p) and os.path.getsize(p) > 500)]
+    todo = [(t, p) for t, p in todo if not (os.path.exists(p) and os.path.getsize(p) > 0)]
     print(f'голос {voice}: всего {len(texts)}, к генерации {len(todo)}', flush=True)
     sem = asyncio.Semaphore(CONCURRENCY)
     stats = {'done': 0, 'fail': 0, 'total': len(todo), 't0': time.time(), 'failed': []}
