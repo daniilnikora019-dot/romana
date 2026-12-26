@@ -275,7 +275,7 @@ async function downloadAudio() {
       if (!left) break;
       if (pass) await new Promise(r => setTimeout(r, 1500 * pass));
       let next = 0, bad = 0, full = false;
-      await Promise.all(Array.from({ length: 8 }, async () => {
+      await Promise.all(Array.from({ length: 24 }, async () => {
         while (live() && !full && bad < 20 && next < miss.length) {
           const url = miss[next++];
           let res;
