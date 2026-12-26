@@ -1,9 +1,9 @@
 importScripts('config.js');
 
-/* Офлайн-кэш: оболочка и словарь — заранее, озвучка — по мере прослушивания. */
-const SHELL = `${L.key}-shell-v7`;
-const AUDIO = `${L.key}-audio-v1`;
-const AUDIO_LIMIT = 1200;                    // сколько озвучек держать офлайн
+/* Офлайн-кэш: оболочка и словарь - заранее, озвучка - по мере прослушивания
+   или целиком, кнопкой в настройках (см. «озвучка на телефоне» в app.js). */
+const SHELL = `${L.key}-shell-v8`;
+const AUDIO = `${L.key}-audio-v1`;           // то же имя - в app.js
 const SHELL_FILES = [
   './', './index.html', './style.css', './app.js', './config.js', './manifest.json',
   './icons/icon-192-v2.png', './icons/apple-touch-icon-v2.png',
@@ -21,12 +21,33 @@ self.addEventListener('activate', (e) => {
     .then(() => self.clients.claim()));
 });
 
-async function trimAudioCache() {
-  const cache = await caches.open(AUDIO);
-  const keys = await cache.keys();
-  if (keys.length > AUDIO_LIMIT) {
-    for (const k of keys.slice(0, keys.length - AUDIO_LIMIT)) await cache.delete(k);
+/* Safari просит звук кусками (заголовок Range) и ждёт ответа 206. В кэш же можно
+   положить только файл целиком: cache.put ответа 206 отклоняется. Поэтому из сети
+   всегда берём полный файл, а нужный кусок вырезаем сами. */
+async function audioPart(res, range) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(range || '');
+  if (!m || (!m[1] && !m[2])) return res;
+  const buf = await res.arrayBuffer(), size = buf.byteLength;
+  const from = m[1] ? +m[1] : Math.max(0, size - +m[2]);
+  const to = m[1] && m[2] ? Math.min(+m[2], size - 1) : size - 1;
+  if (from > to) return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${size}` } });
+  return new Response(buf.slice(from, to + 1), { status: 206, headers: {
+    'Content-Type': res.headers.get('content-type') || 'audio/mpeg',
+    'Content-Range': `bytes ${from}-${to}/${size}`,
+    'Content-Length': String(to - from + 1), 'Accept-Ranges': 'bytes',
+  } });
+}
+
+async function audioResponse(e) {
+  const cache = await caches.open(AUDIO), url = e.request.url;
+  let res = await cache.match(url, { ignoreVary: true });
+  if (!res) {
+    res = await fetch(url);
+    if (res.status !== 200) return res;
+    const copy = res.clone();
+    e.waitUntil(cache.put(url, copy).catch(() => {}));   // нет места - просто играем из сети
   }
+  return audioPart(res, e.request.headers.get('range'));
 }
 
 self.addEventListener('fetch', (e) => {
@@ -34,13 +55,8 @@ self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
 
   if (url.pathname.endsWith('.mp3')) {                       // озвучка: сначала кэш, потом сеть
-    e.respondWith(caches.open(AUDIO).then(async (cache) => {
-      const hit = await cache.match(e.request);
-      if (hit) return hit;
-      const res = await fetch(e.request);
-      if (res.ok) { cache.put(e.request, res.clone()); trimAudioCache(); }
-      return res;
-    }));
+    if (e.request.headers.has('x-save')) return;             // скачивание впрок: в кэш кладёт сама страница
+    e.respondWith(audioResponse(e));
     return;
   }
 

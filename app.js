@@ -50,7 +50,9 @@ function goalText(done, goal) {
 
 function pendingDrill() {
   const ids = S.prog.pend || [];
-  return ids.map(id => S.byId.get(id)).filter(w => w && wp(w.id).s === 'learning' && !(wp(w.id).r > 0));
+  // слова вне выбранных категорий и уровней не навязываем: после смены темы
+  // «доведение начатого» не должно возвращать старую тему (они вернутся с её выбором)
+  return ids.map(id => S.byId.get(id)).filter(w => w && wp(w.id).s === 'learning' && !(wp(w.id).r > 0) && inScope(w));
 }
 function markPending(id, on) {
   const ids = new Set(S.prog.pend || []);
@@ -195,6 +197,121 @@ function speak(text) {
   // прочие технические ошибки ничего ему не говорят — о них молчим.
   a.onerror = () => { if (!navigator.onLine) toast('Нет интернета — озвучка этого слова не загрузилась'); };
   a.play().catch(() => {});
+}
+
+/* ---------------- озвучка на телефоне ----------------
+   Все файлы выбранного голоса складываются в тот же кэш, из которого sw.js
+   отдаёт звук. Недостающее каждый раз считается заново по кэшу, поэтому обрыв
+   ничего не портит: следующий запуск докачает только то, чего нет.
+   В памяти устройства помним { voice, done }: незаконченное скачивание само
+   продолжается при запуске, а у законченного докачиваются новые слова. */
+const AUDIO_CACHE = `${L.key}-audio-v1`;       // то же имя - в sw.js
+const OFFLINE_KEY = `${L.key}_audio_offline_v1`;
+const TOPUP_MAX = 500;                         // больше - значит, iOS очистила память: без спроса не качаем
+const AD = { run: null, have: 0, total: 0, note: '' };
+
+const audioOfflineOk = () => !!(window.caches && navigator.serviceWorker);
+const curVoice = () => (L.voice.single ? 'f' : S.prog.set.voice);
+function offlineMark() {
+  try { return JSON.parse(localStorage.getItem(OFFLINE_KEY)); } catch (e) { return null; }
+}
+function setOfflineMark(m) {
+  try { m ? localStorage.setItem(OFFLINE_KEY, JSON.stringify(m)) : localStorage.removeItem(OFFLINE_KEY); } catch (e) {}
+}
+
+async function audioMissing(voice) {
+  const cache = await caches.open(AUDIO_CACHE);
+  const saved = new Set((await cache.keys()).map(r => new URL(r.url).pathname));
+  const all = [...new Set(Object.values(S.audio))].map(h => new URL(`audio/${voice}/${h}.mp3`, document.baseURI));
+  return { cache, total: all.length, miss: all.filter(u => !saved.has(u.pathname)).map(u => u.href) };
+}
+
+/* Состояние - в строку настроек, если она сейчас на экране. */
+async function paintOffline() {
+  if (!$('#s-off')) return;
+  if (!AD.run) {
+    try {
+      const { total, miss } = await audioMissing(curVoice());
+      if (!AD.run) { AD.total = total; AD.have = total - miss.length; }
+    } catch (e) { AD.note = 'Память приложения недоступна'; }
+  }
+  const btn = $('#s-off'), txt = $('#s-off-st');
+  if (!btn || !txt) return;
+  const full = AD.total > 0 && AD.have >= AD.total;
+  btn.hidden = !AD.run && (full || !AD.total);
+  btn.textContent = AD.run ? 'Остановить' : AD.have ? 'Докачать' : 'Скачать';
+  txt.textContent = AD.run ? `Скачиваю: ${AD.have} из ${AD.total}. Не закрывайте приложение`
+    : full ? 'Вся озвучка этого голоса скачана, интернет не нужен'
+    : `${AD.note ? AD.note + '. ' : ''}На телефоне ${AD.have} из ${AD.total}, весь голос - около ${L.voice.mb} МБ`;
+}
+
+function stopOffline() {
+  if (AD.run) AD.run.abort();
+  AD.run = null;
+}
+
+async function downloadAudio() {
+  if (AD.run) return;
+  const run = AD.run = new AbortController(), voice = curVoice();
+  const live = () => AD.run === run;
+  let lock = null, painted = 0;
+  AD.note = '';
+  // без этого экран гаснет, и iOS замораживает скачивание
+  const keepAwake = async () => {
+    try { if (live() && !document.hidden) lock = await navigator.wakeLock.request('screen'); } catch (e) {}
+  };
+  document.addEventListener('visibilitychange', keepAwake);
+  keepAwake();
+  try {
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    let left = Infinity;
+    // проходов несколько: сервер может отказать отдельным файлам или попросить паузу
+    for (let pass = 0; pass < 5 && live(); pass++) {
+      const { cache, total, miss } = await audioMissing(voice);
+      if (!live()) return;
+      left = miss.length;
+      AD.total = total; AD.have = total - left;
+      paintOffline();
+      if (!left) break;
+      if (pass) await new Promise(r => setTimeout(r, 1500 * pass));
+      let next = 0, bad = 0, full = false;
+      await Promise.all(Array.from({ length: 8 }, async () => {
+        while (live() && !full && bad < 20 && next < miss.length) {
+          const url = miss[next++];
+          let res;
+          try {
+            res = await fetch(url, { headers: { 'x-save': '1' }, signal: run.signal });
+            if (res.status !== 200) throw new Error(res.status);
+            res = new Response(await res.arrayBuffer(), { headers: { 'Content-Type': 'audio/mpeg' } });
+          } catch (e) { bad++; continue; }
+          try { await cache.put(url, res); } catch (e) { full = true; AD.note = 'На телефоне не хватает места'; break; }
+          if (!live()) break;
+          AD.have++; left--;
+          if (Date.now() - painted > 250) { painted = Date.now(); paintOffline(); }
+        }
+      }));
+      if (full) break;
+    }
+    if (!live()) return;
+    if (!left) { setOfflineMark({ voice, done: true }); toast('Озвучка скачана'); }
+    else if (!AD.note) AD.note = navigator.onLine ? 'Скачалось не всё' : 'Нет интернета';
+  } catch (e) {
+    if (live()) AD.note = 'Не получилось скачать';
+  } finally {
+    document.removeEventListener('visibilitychange', keepAwake);
+    if (lock) lock.release().catch(() => {});
+    if (live()) AD.run = null;
+    paintOffline();
+  }
+}
+
+async function resumeOffline() {
+  const m = offlineMark();
+  if (!m || AD.run || !audioOfflineOk() || !navigator.onLine || m.voice !== curVoice()) return;
+  try {
+    const { miss } = await audioMissing(m.voice);
+    if (miss.length && (!m.done || miss.length <= TOPUP_MAX)) downloadAudio();
+  } catch (e) {}
 }
 
 /* ---------------- утилиты ---------------- */
@@ -2160,7 +2277,7 @@ ROUTES.cats = function () {
     </p>
   </div>`);
   bindSubHead(box);
-  const refresh = () => { S.session = null; render(); };
+  const refresh = () => { S.session = null; dropLearn(); render(); };
   $$('.cat-card', box).forEach(c => c.onclick = () => {
     const id = c.dataset.cat, i = st.cats.indexOf(id);
     if (i >= 0) st.cats.splice(i, 1); else st.cats.push(id);
@@ -2952,6 +3069,8 @@ ROUTES.settings = function () {
       ${row('Скорость речи', '<span id="s-speed-val">' + (st.speed || 1).toFixed(1) + '</span>×',
         `<input type="range" id="s-speed" min="0.5" max="1.5" step="0.1" value="${st.speed || 1}">`)}
       ${row('Показывать транслитерацию', L.translitNote, `<span data-sw="translit">${sw(st.translit)}</span>`)}
+      ${audioOfflineOk() ? row('Озвучка без интернета', '<span id="s-off-st">Проверяю…</span>',
+        `<button class="btn ghost sm" id="s-off" hidden>Скачать</button>`) : ''}
       ${row('Проверить звук', 'Если слова молчат: покажет, дело в файлах приложения или в устройстве',
         `<button class="btn ghost sm" id="s-check">Проверить</button>`)}
     </div>
@@ -2995,7 +3114,18 @@ ROUTES.settings = function () {
   });
   $('#s-theme', bg).onchange = (e) => { localStorage.setItem(THEME_KEY, e.target.value); applyTheme(); };
   const voiceSel = $('#s-voice', bg);
-  if (voiceSel) voiceSel.onchange = (e) => { st.voice = e.target.value; saveProgress(); speak(L.sample); };
+  if (voiceSel) voiceSel.onchange = (e) => { 
+    stopOffline(); AD.note = '';                  // качается всегда только выбранный голос
+    st.voice = e.target.value; saveProgress(); speak(L.sample); paintOffline();
+  };
+  if ($('#s-off', bg)) {
+    $('#s-off', bg).onclick = () => {
+      if (AD.run) { stopOffline(); setOfflineMark(null); paintOffline(); return; }
+      setOfflineMark({ voice: curVoice(), done: false });
+      downloadAudio();
+    };
+    setTimeout(paintOffline, 0);                  // строка появится на странице после отрисовки
+  }
   $('#s-rmode', bg).onchange = (e) => { st.reviewMode = e.target.value; saveProgress(); S.session = null; dropSession(); };
   $('#s-scope', bg).onchange = (e) => { st.reviewScope = e.target.value; saveProgress(); S.session = null; dropSession(); };
   $('#s-mreps', bg).onchange = (e) => { st.masterReps = +e.target.value; saveProgress(); S.session = null; dropSession(); };
@@ -3638,7 +3768,10 @@ function bindDataUpdates() {
       if (ends(L.data.words)(path)) {
         applyWords(await fetch(L.data.words).then(r => r.json()));
         toast('Словарь обновился');
-      } else if (ends(L.data.audio)(path)) S.audio = await fetch(L.data.audio).then(r => r.json());
+      } else if (ends(L.data.audio)(path)) {
+        S.audio = await fetch(L.data.audio).then(r => r.json());
+        resumeOffline();                          // к новым словам докачать звук
+      }
       else if (ends(L.data.alphabet)(path)) S.alphabet = await fetch(L.data.alphabet).then(r => r.json());
       else if (ends(L.data.mnemonics)(path)) S.mnemo = await fetch(L.data.mnemonics).then(r => r.json());
       else if (ends(L.data.examples)(path)) S.examples = await fetch(L.data.examples).then(r => r.json());
@@ -3717,6 +3850,7 @@ async function boot() {
   bindDataUpdates();
   bindSync();
   bindPush();
+  setTimeout(resumeOffline, 4000);                  // не мешая запуску
   document.addEventListener('keydown', (e) => {
     if (e.target.matches('input,select,textarea')) return;
     if (S.alphaQuiz && S.alphaKeys) S.alphaKeys(e);
